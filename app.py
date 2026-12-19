@@ -5,23 +5,36 @@ import streamlit as st
 st.set_page_config(page_title="E-commerce Profitability Dashboard", layout="wide")
 st.title("E-commerce Sales & Profitability Dashboard")
 
-csv_path = Path("Data/superstore_cleaned.csv")
+csv_candidates = [Path("Data/superstore_cleaned.csv"), Path("Data/Data/SampleSuperstore.csv")]
+csv_path = next((p for p in csv_candidates if p.exists()), None)
+
+if csv_path is None:
+    st.error("Dataset not found. Expected Data/superstore_cleaned.csv.")
+    st.stop()
+
 df = pd.read_csv(csv_path)
 
-# Filters
+has_order_date = any(col.lower().replace("_", " ") == "order date" for col in df.columns)
+if not has_order_date:
+    st.caption("Note: This dataset extract does not contain an Order Date column, so time-series trends are omitted.")
+
 regions = ["All"] + sorted(df["Region"].dropna().unique().tolist())
 selected_region = st.sidebar.selectbox("Region", regions)
 
 categories = ["All"] + sorted(df["Category"].dropna().unique().tolist())
 selected_category = st.sidebar.selectbox("Category", categories)
 
+segments = ["All"] + sorted(df["Segment"].dropna().unique().tolist())
+selected_segment = st.sidebar.selectbox("Segment", segments)
+
 filtered = df.copy()
 if selected_region != "All":
     filtered = filtered[filtered["Region"] == selected_region]
 if selected_category != "All":
     filtered = filtered[filtered["Category"] == selected_category]
+if selected_segment != "All":
+    filtered = filtered[filtered["Segment"] == selected_segment]
 
-# KPIs
 total_sales = filtered["Sales"].sum()
 total_profit = filtered["Profit"].sum()
 margin = (total_profit / total_sales * 100) if total_sales else 0
@@ -33,7 +46,6 @@ c2.metric("Total Profit", f"${total_profit:,.2f}")
 c3.metric("Profit Margin", f"{margin:.2f}%")
 c4.metric("Loss Order Rate", f"{loss_rate:.2f}%")
 
-# Charts
 col_left, col_right = st.columns(2)
 with col_left:
     st.subheader("Profit by Sub-Category")

@@ -3,116 +3,156 @@ import matplotlib.pyplot as plt
 import pandas as pd
 import seaborn as sns
 
-csv_file = next(Path(".").rglob("SampleSuperstore.csv"))
-df = pd.read_csv(csv_file, encoding="windows-1252")
 
-df.columns = [str(c).strip() for c in df.columns]
-print("Columns in CSV:", list(df.columns))
+def resolve_input_csv() -> Path:
+    candidates = [
+        Path("Data/superstore_cleaned.csv"),
+        Path("Data/Data/SampleSuperstore.csv"),
+        Path("SampleSuperstore.csv"),
+    ]
+    for path in candidates:
+        if path.exists():
+            return path
+    matches = list(Path(".").rglob("*Superstore*.csv"))
+    if matches:
+        return matches[0]
+    raise FileNotFoundError("Could not locate any Superstore CSV file in the repository.")
 
-col_map = {c.lower().replace("_", " ").replace("-", " "): c for c in df.columns}
 
-order_col = col_map.get("order date")
-ship_col = col_map.get("ship date")
-sales_col = col_map.get("sales")
-profit_col = col_map.get("profit")
-discount_col = col_map.get("discount")
-subcat_col = col_map.get("sub category")
-ship_mode_col = col_map.get("ship mode")
-customer_col = col_map.get("customer name")
+def main() -> None:
+    csv_path = resolve_input_csv()
+    encoding = "utf-8" if csv_path.name == "superstore_cleaned.csv" else "windows-1252"
+    df = pd.read_csv(csv_path, encoding=encoding)
+    df.columns = [str(col).strip() for col in df.columns]
 
-out_dir = Path("visuals")
-out_dir.mkdir(exist_ok=True)
+    col_map = {col.lower().replace("_", " ").replace("-", " "): col for col in df.columns}
+    order_col = col_map.get("order date")
+    sales_col = col_map["sales"]
+    profit_col = col_map["profit"]
+    discount_col = col_map["discount"]
+    ship_mode_col = col_map["ship mode"]
+    segment_col = col_map["segment"]
+    region_col = col_map["region"]
+    category_col = col_map["category"]
+    subcat_col = col_map["sub category"]
 
-if sales_col and profit_col:
+    df[sales_col] = pd.to_numeric(df[sales_col], errors="coerce")
+    df[profit_col] = pd.to_numeric(df[profit_col], errors="coerce")
+    df[discount_col] = pd.to_numeric(df[discount_col], errors="coerce")
+
     df["Profit Margin (%)"] = (df[profit_col] / df[sales_col].replace(0, pd.NA)) * 100
-
-# 1. Monthly Sales & Profit (only if Order Date exists)
-if order_col and sales_col and profit_col:
-    df[order_col] = pd.to_datetime(df[order_col], errors="coerce")
-    df["YearMonth"] = df[order_col].dt.to_period("M").astype(str)
-    monthly = df.groupby("YearMonth")[[sales_col, profit_col]].sum().reset_index()
-
-    plt.figure(figsize=(12, 5))
-    plt.plot(monthly["YearMonth"], monthly[sales_col], label="Sales ($)", linewidth=2)
-    plt.plot(monthly["YearMonth"], monthly[profit_col], label="Profit ($)", linewidth=2)
-    plt.xticks(rotation=60, ha="right", fontsize=8)
-    plt.title("Monthly Sales vs Profit Trend", fontsize=13, fontweight="bold")
-    plt.legend()
-    plt.tight_layout()
-    plt.savefig(out_dir / "monthly_sales_profit_trend.png", dpi=300)
-    plt.close()
-
-# 2. Discount Slab Leakage
-if discount_col and profit_col:
     bins = [-0.01, 0.0, 0.15, 0.39, 1.0]
     labels = ["0% (No Discount)", "1-15% (Low)", "20-39% (Medium)", "40%+ (Heavy)"]
     df["Discount Slab"] = pd.cut(df[discount_col], bins=bins, labels=labels)
 
-    slab_summary = df.groupby("Discount Slab", observed=False).agg(
-        orders=(profit_col, "count"),
-        loss_orders=(profit_col, lambda s: (s < 0).sum()),
-        total_profit=(profit_col, "sum"),
+    if order_col:
+        parsed_dates = pd.to_datetime(df[order_col], errors="coerce")
+        if parsed_dates.notna().any():
+            df["YearMonth"] = parsed_dates.dt.to_period("M").astype(str)
+            monthly = (
+                df.dropna(subset=["YearMonth"])
+                .groupby("YearMonth", as_index=False)
+                .agg(sales=(sales_col, "sum"), profit=(profit_col, "sum"))
+            )
+            monthly["Profit_MoM_Pct"] = monthly["profit"].pct_change() * 100
+            monthly.to_csv(Path("Data/monthly_summary.csv"), index=False)
+        else:
+            print("Note: 'Order Date' exists but has no valid dates; monthly trend skipped.")
+    else:
+        print("Note: 'Order Date' column not found in dataset; monthly trend skipped.")
+
+    data_dir = Path("Data")
+    visuals_dir = Path("visuals")
+    data_dir.mkdir(exist_ok=True)
+    visuals_dir.mkdir(exist_ok=True)
+
+    df.to_csv(data_dir / "superstore_cleaned.csv", index=False)
+
+    slab_summary = (
+        df.groupby("Discount Slab", observed=False)
+        .agg(
+            orders=(profit_col, "count"),
+            sales=(sales_col, "sum"),
+            profit=(profit_col, "sum"),
+            loss_rate_pct=(profit_col, lambda s: (s < 0).mean() * 100),
+        )
+        .round(2)
     )
-    slab_summary["loss_rate_pct"] = (slab_summary["loss_orders"] / slab_summary["orders"]) * 100
     print("\n=== Discount Slab Summary ===")
-    print(slab_summary.round(2))
+    print(slab_summary)
 
-    plt.figure(figsize=(8, 5))
-    sns.barplot(x=slab_summary.index.astype(str), y=slab_summary["loss_rate_pct"])
-    plt.title("Loss-Making Order Rate (%) by Discount Slab", fontsize=13, fontweight="bold")
-    plt.ylabel("Loss Order Rate (%)")
-    plt.tight_layout()
-    plt.savefig(out_dir / "discount_slab_loss_rate.png", dpi=300)
-    plt.close()
-
-# 3. Ship Mode Profit & Shipping Days
-if ship_mode_col and profit_col:
-    agg_dict = {"total_profit": (profit_col, "sum")}
-    if order_col and ship_col:
-        df[ship_col] = pd.to_datetime(df[ship_col], errors="coerce")
-        df["Shipping Days"] = (df[ship_col] - df[order_col]).dt.days
-        agg_dict["avg_days"] = ("Shipping Days", "mean")
-    if "Profit Margin (%)" in df.columns:
-        agg_dict["avg_margin"] = ("Profit Margin (%)", "mean")
-
-    ship_summary = df.groupby(ship_mode_col).agg(**agg_dict)
+    ship_summary = (
+        df.groupby(ship_mode_col, observed=False)
+        .agg(
+            total_profit=(profit_col, "sum"),
+            avg_margin=("Profit Margin (%)", "mean"),
+        )
+        .round(2)
+    )
     print("\n=== Shipping Mode Summary ===")
-    print(ship_summary.round(2))
+    print(ship_summary)
 
-    plt.figure(figsize=(8, 5))
-    sns.barplot(x=ship_summary.index, y=ship_summary["total_profit"])
-    plt.title("Total Profit by Shipping Mode", fontsize=13, fontweight="bold")
-    plt.axhline(0, color="black", linewidth=0.8)
-    plt.tight_layout()
-    plt.savefig(out_dir / "profit_by_ship_mode.png", dpi=300)
-    plt.close()
-
-# 4. Pareto (80/20) on Customers
-if customer_col and profit_col:
-    cust_profit = (
-        df.groupby(customer_col)[profit_col]
-        .sum()
-        .sort_values(ascending=False)
+    segment_slab_summary = (
+        df.groupby([segment_col, "Discount Slab"], observed=False)
+        .agg(
+            orders=(profit_col, "count"),
+            sales=(sales_col, "sum"),
+            profit=(profit_col, "sum"),
+            loss_rate_pct=(profit_col, lambda s: (s < 0).mean() * 100),
+        )
         .reset_index()
     )
-    pos_sum = cust_profit[profit_col].clip(lower=0).sum()
-    if pos_sum > 0:
-        cust_profit["cum_share_pct"] = cust_profit[profit_col].clip(lower=0).cumsum() / pos_sum * 100
-        cust_profit["cust_pct"] = (cust_profit.index + 1) / len(cust_profit) * 100
+    segment_slab_summary.to_csv(data_dir / "segment_discount_summary.csv", index=False)
 
-        plt.figure(figsize=(8, 5))
-        plt.plot(cust_profit["cust_pct"], cust_profit["cum_share_pct"], linewidth=2)
-        plt.axhline(80, color="red", linestyle="--", linewidth=1, label="80% Profit Line")
-        plt.title("Customer Profit Pareto Curve (80/20 Check)", fontsize=13, fontweight="bold")
-        plt.xlabel("Cumulative % of Customers")
-        plt.ylabel("Cumulative % of Positive Profit")
-        plt.legend()
-        plt.tight_layout()
-        plt.savefig(out_dir / "customer_pareto_curve.png", dpi=300)
-        plt.close()
+    sns.set_theme(style="whitegrid")
 
-    print("\n=== Top 5 Customers by Profit ===")
-    print(cust_profit.head(5).round(2))
+    plt.figure(figsize=(10, 5))
+    subcat_profit = df.groupby(subcat_col)[profit_col].sum().sort_values()
+    sns.barplot(x=subcat_profit.values, y=subcat_profit.index)
+    plt.title("Profit by Sub-Category")
+    plt.xlabel("Total Profit ($)")
+    plt.tight_layout()
+    plt.savefig(visuals_dir / "profit_by_subcategory.png", dpi=200)
+    plt.close()
 
-df.to_csv(Path("Data") / "superstore_cleaned.csv", index=False)
-print("\nDone!")
+    plt.figure(figsize=(8, 4.5))
+    ship_profit = df.groupby(ship_mode_col)[profit_col].sum().sort_values(ascending=False)
+    sns.barplot(x=ship_profit.index, y=ship_profit.values)
+    plt.title("Profit by Ship Mode")
+    plt.ylabel("Total Profit ($)")
+    plt.tight_layout()
+    plt.savefig(visuals_dir / "profit_by_ship_mode.png", dpi=200)
+    plt.close()
+
+    plt.figure(figsize=(8, 4.5))
+    loss_rates = df.groupby("Discount Slab", observed=False)[profit_col].apply(lambda s: (s < 0).mean() * 100)
+    sns.barplot(x=loss_rates.index.astype(str), y=loss_rates.values)
+    plt.title("Loss Rate (%) by Discount Slab")
+    plt.ylabel("Loss Rate (%)")
+    plt.tight_layout()
+    plt.savefig(visuals_dir / "discount_slab_loss_rate.png", dpi=200)
+    plt.close()
+
+    plt.figure(figsize=(8, 4.5))
+    disc_profit = df.groupby(discount_col)[profit_col].mean()
+    sns.lineplot(x=disc_profit.index, y=disc_profit.values, marker="o")
+    plt.title("Discount vs Average Profit")
+    plt.xlabel("Discount")
+    plt.ylabel("Average Profit ($)")
+    plt.tight_layout()
+    plt.savefig(visuals_dir / "discount_vs_profit.png", dpi=200)
+    plt.close()
+
+    plt.figure(figsize=(8, 4.5))
+    pivot = df.pivot_table(index=region_col, columns=category_col, values=profit_col, aggfunc="sum")
+    sns.heatmap(pivot, annot=True, fmt=".0f", cmap="RdYlGn", center=0)
+    plt.title("Profit Heatmap: Region vs Category")
+    plt.tight_layout()
+    plt.savefig(visuals_dir / "region_category_heatmap.png", dpi=200)
+    plt.close()
+
+    print(f"\nLoaded: {csv_path} | Rows: {len(df)} | Done!")
+
+
+if __name__ == "__main__":
+    main()
