@@ -16,7 +16,7 @@ def resolve_input_csv() -> Path:
     matches = list(Path(".").rglob("*Superstore*.csv"))
     if matches:
         return matches[0]
-    raise FileNotFoundError("Could not locate any Superstore CSV file in the repository.")
+    raise FileNotFoundError("Could not locate any Superstore CSV file.")
 
 
 def main() -> None:
@@ -26,7 +26,8 @@ def main() -> None:
     df.columns = [str(col).strip() for col in df.columns]
 
     col_map = {col.lower().replace("_", " ").replace("-", " "): col for col in df.columns}
-    order_col = col_map.get("order date")
+    order_date_col = col_map.get("order date")
+    order_id_col = col_map.get("order id")
     sales_col = col_map["sales"]
     profit_col = col_map["profit"]
     discount_col = col_map["discount"]
@@ -36,17 +37,28 @@ def main() -> None:
     category_col = col_map["category"]
     subcat_col = col_map["sub category"]
 
-    df[sales_col] = pd.to_numeric(df[sales_col], errors="coerce")
-    df[profit_col] = pd.to_numeric(df[profit_col], errors="coerce")
-    df[discount_col] = pd.to_numeric(df[discount_col], errors="coerce")
+    for col in (sales_col, profit_col, discount_col):
+        df[col] = pd.to_numeric(df[col], errors="coerce")
 
     df["Profit Margin (%)"] = (df[profit_col] / df[sales_col].replace(0, pd.NA)) * 100
+
+    # Exact alignment between bins and labels (no 15%-39% vs 20%-39% mismatch)
     bins = [-0.01, 0.0, 0.15, 0.39, 1.0]
-    labels = ["0% (No Discount)", "1-15% (Low)", "20-39% (Medium)", "40%+ (Heavy)"]
+    labels = [
+        "0% (No Discount)",
+        "0.1-15% (Low)",
+        "16-39% (Medium)",
+        "40%+ (Heavy)",
+    ]
     df["Discount Slab"] = pd.cut(df[discount_col], bins=bins, labels=labels)
 
-    if order_col:
-        parsed_dates = pd.to_datetime(df[order_col], errors="coerce")
+    data_dir = Path("Data")
+    visuals_dir = Path("visuals")
+    data_dir.mkdir(exist_ok=True)
+    visuals_dir.mkdir(exist_ok=True)
+
+    if order_date_col:
+        parsed_dates = pd.to_datetime(df[order_date_col], errors="coerce")
         if parsed_dates.notna().any():
             df["YearMonth"] = parsed_dates.dt.to_period("M").astype(str)
             monthly = (
@@ -55,54 +67,39 @@ def main() -> None:
                 .agg(sales=(sales_col, "sum"), profit=(profit_col, "sum"))
             )
             monthly["Profit_MoM_Pct"] = monthly["profit"].pct_change() * 100
-            monthly.to_csv(Path("Data/monthly_summary.csv"), index=False)
+            monthly.to_csv(data_dir / "monthly_summary.csv", index=False)
         else:
-            print("Note: 'Order Date' exists but has no valid dates; monthly trend skipped.")
+            print("Note: 'Order Date' has no valid dates; monthly trend skipped.")
     else:
-        print("Note: 'Order Date' column not found in dataset; monthly trend skipped.")
-
-    data_dir = Path("Data")
-    visuals_dir = Path("visuals")
-    data_dir.mkdir(exist_ok=True)
-    visuals_dir.mkdir(exist_ok=True)
+        print("Note: 'Order Date' column missing; monthly trend skipped.")
 
     df.to_csv(data_dir / "superstore_cleaned.csv", index=False)
 
+    loss_basis = "unique_orders" if order_id_col else "rows"
     slab_summary = (
         df.groupby("Discount Slab", observed=False)
         .agg(
-            orders=(profit_col, "count"),
+            records=(profit_col, "count"),
             sales=(sales_col, "sum"),
             profit=(profit_col, "sum"),
-            loss_rate_pct=(profit_col, lambda s: (s < 0).mean() * 100),
+            row_loss_rate_pct=(profit_col, lambda s: (s < 0).mean() * 100),
         )
         .round(2)
     )
-    print("\n=== Discount Slab Summary ===")
+    print(f"\n=== Discount Slab Summary (basis: {loss_basis} / rows) ===")
     print(slab_summary)
 
-    ship_summary = (
-        df.groupby(ship_mode_col, observed=False)
-        .agg(
-            total_profit=(profit_col, "sum"),
-            avg_margin=("Profit Margin (%)", "mean"),
-        )
-        .round(2)
-    )
-    print("\n=== Shipping Mode Summary ===")
-    print(ship_summary)
-
-    segment_slab_summary = (
+    segment_slab = (
         df.groupby([segment_col, "Discount Slab"], observed=False)
         .agg(
-            orders=(profit_col, "count"),
+            records=(profit_col, "count"),
             sales=(sales_col, "sum"),
             profit=(profit_col, "sum"),
-            loss_rate_pct=(profit_col, lambda s: (s < 0).mean() * 100),
+            row_loss_rate_pct=(profit_col, lambda s: (s < 0).mean() * 100),
         )
         .reset_index()
     )
-    segment_slab_summary.to_csv(data_dir / "segment_discount_summary.csv", index=False)
+    segment_slab.to_csv(data_dir / "segment_discount_summary.csv", index=False)
 
     sns.set_theme(style="whitegrid")
 
@@ -125,9 +122,11 @@ def main() -> None:
     plt.close()
 
     plt.figure(figsize=(8, 4.5))
-    loss_rates = df.groupby("Discount Slab", observed=False)[profit_col].apply(lambda s: (s < 0).mean() * 100)
+    loss_rates = df.groupby("Discount Slab", observed=False)[profit_col].apply(
+        lambda s: (s < 0).mean() * 100
+    )
     sns.barplot(x=loss_rates.index.astype(str), y=loss_rates.values)
-    plt.title("Loss Rate (%) by Discount Slab")
+    plt.title("Row-Level Loss Rate (%) by Discount Slab")
     plt.ylabel("Loss Rate (%)")
     plt.tight_layout()
     plt.savefig(visuals_dir / "discount_slab_loss_rate.png", dpi=200)
@@ -144,7 +143,9 @@ def main() -> None:
     plt.close()
 
     plt.figure(figsize=(8, 4.5))
-    pivot = df.pivot_table(index=region_col, columns=category_col, values=profit_col, aggfunc="sum")
+    pivot = df.pivot_table(
+        index=region_col, columns=category_col, values=profit_col, aggfunc="sum"
+    )
     sns.heatmap(pivot, annot=True, fmt=".0f", cmap="RdYlGn", center=0)
     plt.title("Profit Heatmap: Region vs Category")
     plt.tight_layout()
