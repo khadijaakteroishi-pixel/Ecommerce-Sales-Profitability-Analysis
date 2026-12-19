@@ -42,12 +42,12 @@ def main() -> None:
 
     df["Profit Margin (%)"] = (df[profit_col] / df[sales_col].replace(0, pd.NA)) * 100
 
-    # Exact alignment between bins and labels (no 15%-39% vs 20%-39% mismatch)
-    bins = [-0.01, 0.0, 0.15, 0.39, 1.0]
+    # Aligned with cleaned CSV labels; note 0.01-0.15 falls in 1-15% (Low) and >0.15 to <0.40 in 20-39% (Medium)
+    bins = [-0.01, 0.0, 0.15, 0.3999, 1.0]
     labels = [
         "0% (No Discount)",
-        "0.1-15% (Low)",
-        "16-39% (Medium)",
+        "1-15% (Low)",
+        "20-39% (Medium)",
         "40%+ (Heavy)",
     ]
     df["Discount Slab"] = pd.cut(df[discount_col], bins=bins, labels=labels)
@@ -71,31 +71,33 @@ def main() -> None:
         else:
             print("Note: 'Order Date' has no valid dates; monthly trend skipped.")
     else:
-        print("Note: 'Order Date' column missing; monthly trend skipped.")
+        print("Note: 'Order Date' missing; monthly trend skipped (row-level analysis only).")
+
+    if not order_id_col:
+        print("Note: 'Order ID' missing; unique order-level metrics skipped (row-level basis).")
 
     df.to_csv(data_dir / "superstore_cleaned.csv", index=False)
 
-    loss_basis = "unique_orders" if order_id_col else "rows"
     slab_summary = (
         df.groupby("Discount Slab", observed=False)
         .agg(
-            records=(profit_col, "count"),
+            rows=(profit_col, "count"),
             sales=(sales_col, "sum"),
             profit=(profit_col, "sum"),
-            row_loss_rate_pct=(profit_col, lambda s: (s < 0).mean() * 100),
+            loss_making_row_rate_pct=(profit_col, lambda s: (s < 0).mean() * 100),
         )
         .round(2)
     )
-    print(f"\n=== Discount Slab Summary (basis: {loss_basis} / rows) ===")
+    print("\n=== Discount Slab Summary (Row-Level) ===")
     print(slab_summary)
 
     segment_slab = (
         df.groupby([segment_col, "Discount Slab"], observed=False)
         .agg(
-            records=(profit_col, "count"),
+            rows=(profit_col, "count"),
             sales=(sales_col, "sum"),
             profit=(profit_col, "sum"),
-            row_loss_rate_pct=(profit_col, lambda s: (s < 0).mean() * 100),
+            loss_making_row_rate_pct=(profit_col, lambda s: (s < 0).mean() * 100),
         )
         .reset_index()
     )
@@ -126,8 +128,8 @@ def main() -> None:
         lambda s: (s < 0).mean() * 100
     )
     sns.barplot(x=loss_rates.index.astype(str), y=loss_rates.values)
-    plt.title("Row-Level Loss Rate (%) by Discount Slab")
-    plt.ylabel("Loss Rate (%)")
+    plt.title("Loss-Making Row Rate (%) by Discount Slab")
+    plt.ylabel("Loss-Making Row Rate (%)")
     plt.tight_layout()
     plt.savefig(visuals_dir / "discount_slab_loss_rate.png", dpi=200)
     plt.close()
