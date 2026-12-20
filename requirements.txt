@@ -1,4 +1,6 @@
-﻿pandas
+﻿
+pandas
 matplotlib
 seaborn
 streamlit
+plotly
